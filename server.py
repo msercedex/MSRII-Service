@@ -65,8 +65,3 @@ async def process_batch(
         media_type="text/csv",
         filename="eBay_Scheduled_Listings_Upload.csv",
     )
-```[cite: 6]
-
-* *Verification:* Save `server.py` alongside `processor.py` and `requirements.txt`, push them to GitHub, and create the Render Web Service with `/health` set as the health check path.
-
-Once Render finishes deploying, open `https://<your-render-service>[.onrender.com/health](https://.onrender.com/health)` in your browser to confirm it returns `{"status":"ok"}`—then paste `https://<your-render-service>[.onrender.com/api/process-batch](https://.onrender.com/api/process-batch)` into `index.html` and test a batch.
