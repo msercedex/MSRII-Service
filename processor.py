@@ -368,6 +368,3 @@ def run_batch(
             })
 
     return str(out_csv_path)
-```[cite: 7]
-
-* *Verification:* Save this as `processor.py`, upload `server.py`, `processor.py`, and `requirements.txt` to `MSRII-Service` on GitHub, and then add `GEMINI_API_KEY` and `IMGBB_API_KEY` in Render's **Environment** tab before deploying.
