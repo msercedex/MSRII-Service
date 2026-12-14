@@ -4,6 +4,7 @@ import json
 import csv
 import time
 import base64
+import statistics
 from datetime import datetime, timedelta
 from pathlib import Path
 from PIL import Image
@@ -15,6 +16,11 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 MODEL_NAME = os.getenv("GEMINI_MODEL", "gemini-3.6-flash")
 IMGBB_API_KEY = os.getenv("IMGBB_API_KEY")
 EBAY_CATEGORY_ID = "9886"
+DEFAULT_START_PRICE = "39.99"
+
+EBAY_OAUTH_TOKEN = os.getenv("EBAY_OAUTH_TOKEN", "").strip()
+SEARCHAPI_KEY = os.getenv("SEARCHAPI_KEY", "").strip()
+SCRAPERAPI_KEY = os.getenv("SCRAPERAPI_KEY", "").strip()
 
 SCHEDULE_DELTAS = {
     "instant": None,
@@ -224,6 +230,171 @@ def compute_schedule_time(schedule_delay: str) -> str:
     return (datetime.now() + delta).strftime("%Y-%m-%d %H:%M:%S")
 
 
+def _build_comp_query(brand: str, model: str | None, engine: str | None, title: str, mpn: str) -> str:
+    clean_mpn = (mpn or "").strip()
+    if clean_mpn and clean_mpn.lower() not in {"does not apply", "n/a", "none", "unknown", ""}:
+        return clean_mpn
+
+    cleaned_title = re.sub(r"\s*-\s*[A-Z0-9]{1,8}\s*$", "", (title or ""), flags=re.IGNORECASE)
+    for token in [brand or "", model or "", engine or ""]:
+        if token.strip():
+            cleaned_title = re.sub(re.escape(token.strip()), " ", cleaned_title, flags=re.IGNORECASE)
+
+    part_keywords = " ".join(re.findall(r"[A-Za-z0-9]+", cleaned_title))[:45].strip()
+    parts = [p for p in [brand, model, engine if engine else None, part_keywords] if p and p.strip()]
+    return " ".join(parts).strip()
+
+
+def _fetch_ebay_browse_gbp_prices(query: str, limit: int = 25) -> list[float]:
+    if not EBAY_OAUTH_TOKEN or not query:
+        return []
+    url = "[https://api.ebay.com/buy/browse/v1/item_summary/search](https://api.ebay.com/buy/browse/v1/item_summary/search)"
+    headers = {
+        "Authorization": f"Bearer {EBAY_OAUTH_TOKEN}",
+        "X-EBAY-C-MARKETPLACE-ID": "EBAY_GB",
+    }
+    params = {
+        "q": query,
+        "limit": str(limit),
+        "filter": "conditionIds:{3000|4000|5000},priceCurrency:{GBP}",
+    }
+    resp = requests.get(url, headers=headers, params=params, timeout=15)
+    resp.raise_for_status()
+    payload = resp.json()
+    prices = []
+    for item in payload.get("itemSummaries", []) or []:
+        price_obj = item.get("price") or {}
+        if (price_obj.get("currency") or "GBP").upper() != "GBP":
+            continue
+        title = (item.get("title") or "").lower()
+        if any(bad in title for bad in ("bundle", "job lot", "for parts", "spares or repair", "faulty", "broken")):
+            continue
+        try:
+            val = float(price_obj["value"])
+            if 5.0 <= val <= 2500.0:
+                prices.append(val)
+        except (KeyError, TypeError, ValueError):
+            continue
+    return prices
+
+
+def _fetch_external_uk_comp_prices(query: str) -> list[float]:
+    if not query:
+        return []
+    prices: list[float] = []
+
+    if SEARCHAPI_KEY:
+        resp = requests.get(
+            "[https://www.searchapi.io/api/v1/search](https://www.searchapi.io/api/v1/search)",
+            params={
+                "engine": "ebay_search",
+                "api_key": SEARCHAPI_KEY,
+                "q": query,
+                "condition": "used_good,used_very_good,pre_owned_fair,pre_owned_excellent",
+                "num": "60",
+            },
+            timeout=20,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        for row in data.get("organic_results", []) or []:
+            title = (row.get("title") or "").lower()
+            if any(bad in title for bad in ("bundle", "job lot", "for parts", "spares or repair", "faulty", "broken")):
+                continue
+            price_info = row.get("price")
+            raw_val = None
+            if isinstance(price_info, dict):
+                raw_val = price_info.get("extracted_value") or price_info.get("value")
+            elif isinstance(price_info, (int, float)):
+                raw_val = price_info
+            elif isinstance(price_info, str):
+                match = re.search(r"£?\s*([0-9]+(?:\.[0-9]{1,2})?)", price_info.replace(",", ""))
+                if match:
+                    raw_val = match.group(1)
+            try:
+                val = float(raw_val)
+                if 5.0 <= val <= 2500.0:
+                    prices.append(val)
+            except (TypeError, ValueError):
+                continue
+        if prices:
+            return prices
+
+    if SCRAPERAPI_KEY:
+        ebay_url = f"[https://www.ebay.co.uk/sch/i.html?_nkw=](https://www.ebay.co.uk/sch/i.html?_nkw=){requests.utils.quote(query)}&LH_ItemCondition=3000"
+        resp = requests.get(
+            "[https://api.scraperapi.com/](https://api.scraperapi.com/)",
+            params={"api_key": SCRAPERAPI_KEY, "url": ebay_url},
+            timeout=25,
+        )
+        resp.raise_for_status()
+        html = resp.text
+        for m in re.finditer(r"£\s*([0-9]{1,4}(?:\.[0-9]{2})?)", html):
+            try:
+                val = float(m.group(1))
+                if 5.0 <= val <= 2500.0:
+                    prices.append(val)
+            except ValueError:
+                continue
+
+    return prices
+
+
+def _compute_trimmed_median_price(prices: list[float]) -> str | None:
+    if not prices:
+        return None
+    sorted_p = sorted(prices)
+    if len(sorted_p) >= 6:
+        trim = max(1, len(sorted_p) // 10)
+        trimmed = sorted_p[trim:-trim]
+    else:
+        trimmed = sorted_p
+    median_val = statistics.median(trimmed or sorted_p)
+    clamped = max(9.99, min(999.99, median_val))
+    pounds = max(9, int(round(clamped)) - 1) if clamped % 1 < 0.5 else int(round(clamped))
+    return f"{pounds}.99"
+
+
+def estimate_auto_price(
+    auto_pricing: bool,
+    brand: str,
+    model: str | None,
+    engine: str | None,
+    title: str,
+    mpn: str,
+    cache: dict[str, str] | None = None,
+    log_callback=None,
+) -> str:
+    log = log_callback or (lambda msg: None)
+    if not auto_pricing:
+        return DEFAULT_START_PRICE
+
+    query = _build_comp_query(brand, model, engine, title, mpn)
+    if not query:
+        return DEFAULT_START_PRICE
+
+    cache_key = query.lower()
+    if cache is not None and cache_key in cache:
+        return cache[cache_key]
+
+    try:
+        prices = _fetch_ebay_browse_gbp_prices(query)
+        if not prices:
+            prices = _fetch_external_uk_comp_prices(query)
+        estimated = _compute_trimmed_median_price(prices)
+        if estimated:
+            log(f"   [AUTO PRICE] Query '{query}' -> £{estimated} (from {len(prices)} comps)")
+            if cache is not None:
+                cache[cache_key] = estimated
+            return estimated
+    except Exception as exc:
+        log(f"   [AUTO PRICE FALLBACK] Query '{query}' error ({exc}); defaulting to £{DEFAULT_START_PRICE}")
+
+    if cache is not None:
+        cache[cache_key] = DEFAULT_START_PRICE
+    return DEFAULT_START_PRICE
+
+
 def run_batch(
     input_dir,
     output_csv,
@@ -247,7 +418,8 @@ def run_batch(
     brand_label = (business_name or "").strip() or "MSR Inventory"
     shipping_profile_name = resolve_shipping_profile_name(shipping_policy)
     schedule_time_value = compute_schedule_time(schedule_delay)
-    _ = bool(auto_pricing)
+    use_auto_pricing = bool(auto_pricing)
+    price_cache: dict[str, str] = {}
 
     log(f"[INFO] Scanning {len(images)} photos for SKU end-markers...")
     sets = []
@@ -328,6 +500,17 @@ def run_batch(
             mpn = meta.get("mpn", "Does not apply")
             classic_part = meta.get("classic_car_part", "No")
 
+            start_price = estimate_auto_price(
+                auto_pricing=use_auto_pricing,
+                brand=active_brand,
+                model=locked_model,
+                engine=locked_engine,
+                title=final_ebay_title,
+                mpn=mpn,
+                cache=price_cache,
+                log_callback=log,
+            )
+
             description_html = f"""
             <u><b>{brand_label}</b></u><br><br>
             <ul>
@@ -371,7 +554,7 @@ def run_batch(
                 "*Format": "FixedPrice",
                 "*Duration": "GTC",
                 "*Quantity": "1",
-                "StartPrice": "29.99",
+                "StartPrice": start_price,
                 "*Location": "Mansfield",
                 "ShippingProfileName": shipping_profile_name,
                 "*DispatchTimeMax": "1",
