@@ -26,10 +26,45 @@ from auth import (
 )
 
 
+def sync_admin_from_env():
+    admin_email = (os.getenv("ADMIN_EMAIL") or "").strip().lower()
+    admin_password = os.getenv("ADMIN_PASSWORD") or ""
+    if not admin_email or not admin_password:
+        return
+
+    pw_hash = hash_password(admin_password)
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT id FROM users WHERE LOWER(email) = %s", (admin_email,))
+            existing = cur.fetchone()
+            if existing:
+                cur.execute(
+                    """
+                    UPDATE users
+                    SET role = 'admin',
+                        password_hash = %s
+                    WHERE id = %s
+                    """,
+                    (pw_hash, existing["id"]),
+                )
+            else:
+                cur.execute(
+                    """
+                    INSERT INTO users (
+                        email, password_hash, role, business_name, contact_name, phone, monthly_fee_gbp
+                    )
+                    VALUES (%s, %s, 'admin', 'MSR Marketing', 'Super Admin', '', 0.0)
+                    """,
+                    (admin_email, pw_hash),
+                )
+        conn.commit()
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
     seed_admin_if_configured()
+    sync_admin_from_env()
     yield
 
 
