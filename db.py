@@ -1,0 +1,169 @@
+import os
+import json
+from datetime import datetime, timezone
+import psycopg
+from psycopg.rows import dict_row
+
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+PER_PART_RATE_GBP = float(os.getenv("PER_PART_RATE_GBP", "0.50"))
+MONTHLY_FEE_GBP = float(os.getenv("MONTHLY_FEE_GBP", "0.00"))
+
+
+def get_connection():
+    if not DATABASE_URL:
+        raise RuntimeError("DATABASE_URL environment variable is not set.")
+    return psycopg.connect(DATABASE_URL, row_factory=dict_row)
+
+
+def init_db():
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS users (
+                    id SERIAL PRIMARY KEY,
+                    email TEXT UNIQUE NOT NULL,
+                    password_hash TEXT NOT NULL,
+                    role TEXT NOT NULL DEFAULT 'user',
+                    business_name TEXT NOT NULL DEFAULT '',
+                    contact_name TEXT NOT NULL DEFAULT '',
+                    phone TEXT NOT NULL DEFAULT '',
+                    stripe_customer_id TEXT,
+                    has_payment_method BOOLEAN NOT NULL DEFAULT FALSE,
+                    monthly_fee_gbp NUMERIC(10, 2) NOT NULL DEFAULT 0.00,
+                    parts_processed INTEGER NOT NULL DEFAULT 0,
+                    batches_processed INTEGER NOT NULL DEFAULT 0,
+                    per_part_earned_gbp NUMERIC(10, 2) NOT NULL DEFAULT 0.00,
+                    total_earned_gbp NUMERIC(10, 2) NOT NULL DEFAULT 0.00,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                );
+            """)
+
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS batches (
+                    id SERIAL PRIMARY KEY,
+                    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    make TEXT NOT NULL DEFAULT '',
+                    model TEXT NOT NULL DEFAULT '',
+                    engine TEXT,
+                    parts_count INTEGER NOT NULL DEFAULT 0,
+                    per_part_charge_gbp NUMERIC(10, 2) NOT NULL DEFAULT 0.00,
+                    auto_pricing BOOLEAN NOT NULL DEFAULT FALSE,
+                    pricing_mode TEXT NOT NULL DEFAULT 'mid',
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                );
+            """)
+
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS vehicle_usage (
+                    id SERIAL PRIMARY KEY,
+                    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    make TEXT NOT NULL,
+                    model TEXT NOT NULL,
+                    engine TEXT NOT NULL DEFAULT '',
+                    parts_count INTEGER NOT NULL DEFAULT 0,
+                    batches_count INTEGER NOT NULL DEFAULT 0,
+                    last_used_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    UNIQUE (user_id, make, model, engine)
+                );
+            """)
+        conn.commit()
+
+
+def compute_time_saved(parts_count: int) -> dict:
+    count = max(0, int(parts_count or 0))
+    min_seconds = count * 60
+    max_seconds = count * 120
+    avg_seconds = count * 90
+    return {
+        "min_seconds": min_seconds,
+        "max_seconds": max_seconds,
+        "avg_seconds": avg_seconds,
+        "min_minutes": round(min_seconds / 60, 1),
+        "max_minutes": round(max_seconds / 60, 1),
+        "avg_minutes": round(avg_seconds / 60, 1),
+        "avg_hours": round(avg_seconds / 3600, 2),
+        "range_label": f"{round(min_seconds / 60, 1)}–{round(max_seconds / 60, 1)} mins",
+    }
+
+
+def record_batch_usage(
+    user_id: int,
+    make: str,
+    model: str,
+    engine: str | None,
+    parts_count: int,
+    auto_pricing: bool,
+    pricing_mode: str,
+) -> dict:
+    parts = max(0, int(parts_count or 0))
+    clean_make = (make or "").strip() or "Unspecified"
+    clean_model = (model or "").strip() or "Unspecified"
+    clean_engine = (engine or "").strip()
+    per_part_charge = round(parts * PER_PART_RATE_GBP, 2)
+
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO batches (
+                    user_id, make, model, engine, parts_count,
+                    per_part_charge_gbp, auto_pricing, pricing_mode
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                RETURNING id, created_at
+                """,
+                (
+                    user_id,
+                    clean_make,
+                    clean_model,
+                    clean_engine or None,
+                    parts,
+                    per_part_charge,
+                    bool(auto_pricing),
+                    pricing_mode,
+                ),
+            )
+            batch_row = cur.fetchone()
+
+            cur.execute(
+                """
+                UPDATE users
+                SET parts_processed = parts_processed + %s,
+                    batches_processed = batches_processed + 1,
+                    per_part_earned_gbp = per_part_earned_gbp + %s,
+                    total_earned_gbp = total_earned_gbp + %s
+                WHERE id = %s
+                RETURNING parts_processed, batches_processed, per_part_earned_gbp, total_earned_gbp, monthly_fee_gbp
+                """,
+                (parts, per_part_charge, per_part_charge, user_id),
+            )
+            user_stats = cur.fetchone()
+
+            cur.execute(
+                """
+                INSERT INTO vehicle_usage (user_id, make, model, engine, parts_count, batches_count, last_used_at)
+                VALUES (%s, %s, %s, %s, %s, 1, NOW())
+                ON CONFLICT (user_id, make, model, engine)
+                DO UPDATE SET
+                    parts_count = vehicle_usage.parts_count + EXCLUDED.parts_count,
+                    batches_count = vehicle_usage.batches_count + 1,
+                    last_used_at = NOW()
+                """,
+                (user_id, clean_make, clean_model, clean_engine, parts),
+            )
+        conn.commit()
+
+    return {
+        "batch_id": batch_row["id"],
+        "parts_added": parts,
+        "per_part_charge_gbp": float(per_part_charge),
+        "user_stats": {
+            "parts_processed": user_stats["parts_processed"],
+            "batches_processed": user_stats["batches_processed"],
+            "per_part_earned_gbp": float(user_stats["per_part_earned_gbp"]),
+            "monthly_fee_gbp": float(user_stats["monthly_fee_gbp"]),
+            "total_earned_gbp": float(user_stats["total_earned_gbp"]),
+            "time_saved": compute_time_saved(user_stats["parts_processed"]),
+        },
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+    }
