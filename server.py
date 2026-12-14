@@ -27,6 +27,8 @@ def health_check():
 async def process_batch(
     business_name: str = Form(""),
     shipping_policy: str = Form("GSP_AUTO"),
+    schedule_delay: str = Form("2w"),
+    auto_pricing: str = Form("false"),
     make: str = Form(...),
     model: str = Form(...),
     engine: Optional[str] = Form(None),
@@ -55,6 +57,8 @@ async def process_batch(
             engine=engine,
             business_name=business_name,
             shipping_policy=shipping_policy,
+            schedule_delay=schedule_delay,
+            auto_pricing=(auto_pricing.strip().lower() in {"1", "true", "yes", "on"}),
             log_callback=print,
         )
     except Exception as exc:
