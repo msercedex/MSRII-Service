@@ -16,6 +16,15 @@ MODEL_NAME = os.getenv("GEMINI_MODEL", "gemini-3.6-flash")
 IMGBB_API_KEY = os.getenv("IMGBB_API_KEY")
 EBAY_CATEGORY_ID = "9886"
 
+SCHEDULE_DELTAS = {
+    "instant": None,
+    "1d": timedelta(days=1),
+    "3d": timedelta(days=3),
+    "1w": timedelta(weeks=1),
+    "2w": timedelta(weeks=2),
+    "4w": timedelta(weeks=4),
+}
+
 client = genai.Client(api_key=GEMINI_API_KEY)
 
 
@@ -215,6 +224,14 @@ def resolve_shipping_profile_name(shipping_policy: str) -> str:
     return cleaned
 
 
+def compute_schedule_time(schedule_delay: str) -> str:
+    key = (schedule_delay or "2w").strip().lower()
+    if key == "instant":
+        return ""
+    delta = SCHEDULE_DELTAS.get(key, timedelta(weeks=2))
+    return (datetime.now() + delta).strftime("%Y-%m-%d %H:%M:%S")
+
+
 def run_batch(
     input_dir,
     output_csv,
@@ -223,6 +240,8 @@ def run_batch(
     engine=None,
     business_name="",
     shipping_policy="GSP_AUTO",
+    schedule_delay="2w",
+    auto_pricing=False,
     log_callback=None,
 ):
     log = log_callback or (lambda msg: None)
@@ -235,6 +254,8 @@ def run_batch(
     locked_engine = (engine or "").strip() or None
     brand_label = (business_name or "").strip() or "MSR Inventory"
     shipping_profile_name = resolve_shipping_profile_name(shipping_policy)
+    schedule_time_value = compute_schedule_time(schedule_delay)
+    _ = bool(auto_pricing)  # Placeholder flag for upcoming automated pricing rules
 
     log(f"[INFO] Scanning {len(images)} photos for SKU end-markers...")
     sets = []
@@ -258,7 +279,6 @@ def run_batch(
     total_sets = len(sets)
     log(f"[SUCCESS] Grouped into {total_sets} part sets. Uploading to ImgBB and generating eBay CSV...")
 
-    future_schedule_time = (datetime.now() + timedelta(days=14)).strftime("%Y-%m-%d %H:%M:%S")
     out_csv_path = Path(output_csv)
     out_csv_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -266,105 +286,4 @@ def run_batch(
         csv_file.write("Info,Version=1.0.0,Template=fx_category_template_EBAY_GB\n")
 
         fieldnames = [
-            "*Action(SiteID=UK|Country=GB|Currency=GBP|Version=1193|CC=UTF-8)",
-            "CustomLabel",
-            "*Category",
-            "*Title",
-            "*ConditionID",
-            "PicURL",
-            "*Description",
-            "*Format",
-            "*Duration",
-            "*Quantity",
-            "StartPrice",
-            "*Location",
-            "ShippingProfileName",
-            "*DispatchTimeMax",
-            "*C:Brand",
-            "*C:Manufacturer Part Number",
-            "C:Classic Car Part",
-            "ScheduleTime",
-        ]
-        writer = csv.DictWriter(csv_file, fieldnames=fieldnames)
-        writer.writeheader()
-
-        for idx, (photo_group, sku) in enumerate(sets, start=1):
-            log(f"--- Processing Set {idx} of {total_sets} [SKU: {sku}] ---")
-            meta = evaluate_photo_group(
-                photo_group,
-                sku,
-                brand=active_brand,
-                locked_model=locked_model,
-                locked_engine=locked_engine,
-            )
-
-            raw_title = meta.get("ebay_title", "Auto Part")
-            clean_title = sanitize_path_component(raw_title)
-
-            if sku != "NOSKU":
-                clean_title = re.sub(rf"\s*-\s*{re.escape(sku)}\s*$", "", clean_title, flags=re.IGNORECASE).strip()
-
-            suffix = f" - {sku}" if sku != "NOSKU" else ""
-            max_core_len = 80 - len(suffix)
-            if len(clean_title) > max_core_len:
-                clean_title = clean_title[:max_core_len].strip()
-            final_ebay_title = f"{clean_title}{suffix}"
-
-            brand_val = meta.get("brand", active_brand)
-            mpn = meta.get("mpn", "Does not apply")
-            classic_part = meta.get("classic_car_part", "No")
-
-            description_html = f"""
-            <u><b>{brand_label}</b></u><br><br>
-            <ul>
-                <li><b>Testing:</b> Fully tested and verified operational prior to removal.</li>
-                <li><b>Condition Notes:</b> Pre-owned original part. Shows standard signs of operational wear such as minor surface marks, cosmetic patina, or mounting point marks, but remains in full working order.</li>
-                <li><b>Photos:</b> Please inspect all high-resolution listing photos carefully. The item shown in the images is the exact item you will receive (or an item in identical cosmetic and operational condition).</li>
-            </ul>
-            <br><b>Dispatch &amp; Shipping</b><br><br>
-            <ul>
-                <li><b>Dispatch Time:</b> Same day or next business day dispatch.</li>
-                <li><b>Delivery:</b> Sent via tracked courier service (Standard / Express options available at checkout).</li>
-                <li><b>Packaging:</b> Securely packaged to ensure safe transport.</li>
-                <li><b>Collection:</b> Free collection in person available by prior arrangement.</li>
-            </ul>
-            <br><b>Returns &amp; Support</b><br><br>
-            <ul>
-                <li><b>Returns:</b> Returns accepted in accordance with eBay policies. Returned items must be in their original condition as dispatched, with security markings intact.</li>
-                <li><b>Questions:</b> Contact us directly through eBay messaging for fast assistance with technical queries.</li>
-            </ul>
-            <br><b>About {brand_label}</b><br><br>
-            We are an automotive used parts supplier carrying an extensive inventory of genuine OEM parts across a wide range of models. Browse our eBay store for additional components or send us a message if you require a specific part not currently listed.
-            """
-
-            pic_urls = []
-            for p_path in photo_group:
-                log(f"   Uploading {os.path.basename(p_path)} to ImgBB...")
-                direct_url = upload_to_imgbb(p_path, log_callback=log)
-                if direct_url:
-                    pic_urls.append(direct_url)
-                else:
-                    log(f"   [WARNING] ImgBB upload failed for {os.path.basename(p_path)}")
-
-            writer.writerow({
-                "*Action(SiteID=UK|Country=GB|Currency=GBP|Version=1193|CC=UTF-8)": "Add",
-                "CustomLabel": sku if sku != "NOSKU" else "",
-                "*Category": EBAY_CATEGORY_ID,
-                "*Title": final_ebay_title,
-                "*ConditionID": "3000",
-                "PicURL": "|".join(pic_urls),
-                "*Description": description_html.strip(),
-                "*Format": "FixedPrice",
-                "*Duration": "GTC",
-                "*Quantity": "1",
-                "StartPrice": "29.99",
-                "*Location": "Mansfield",
-                "ShippingProfileName": shipping_profile_name,
-                "*DispatchTimeMax": "1",
-                "*C:Brand": brand_val,
-                "*C:Manufacturer Part Number": mpn,
-                "C:Classic Car Part": classic_part,
-                "ScheduleTime": future_schedule_time,
-            })
-
-    return str(out_csv_path)
+            "*Action(SiteID=UK|Country=GB|Currency
