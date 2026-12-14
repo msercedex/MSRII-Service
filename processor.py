@@ -31,6 +31,8 @@ SCHEDULE_DELTAS = {
     "4w": timedelta(weeks=4),
 }
 
+PRICING_MODES = {"low", "mid", "high"}
+
 client = genai.Client(api_key=GEMINI_API_KEY)
 
 
@@ -230,6 +232,15 @@ def compute_schedule_time(schedule_delay: str) -> str:
     return (datetime.now() + delta).strftime("%Y-%m-%d %H:%M:%S")
 
 
+def normalize_pricing_mode(pricing_mode: str | None) -> str:
+    cleaned = (pricing_mode or "mid").strip().lower()
+    if cleaned in {"lowest", "low", "cheap", "fast"}:
+        return "low"
+    if cleaned in {"highest", "high", "top", "max", "premium"}:
+        return "high"
+    return "mid"
+
+
 def _build_comp_query(brand: str, model: str | None, engine: str | None, title: str, mpn: str) -> str:
     clean_mpn = (mpn or "").strip()
     if clean_mpn and clean_mpn.lower() not in {"does not apply", "n/a", "none", "unknown", ""}:
@@ -372,19 +383,34 @@ def _fetch_gemini_uk_comp_prices(brand: str, model: str | None, engine: str | No
         return []
 
 
-def _compute_trimmed_median_price(prices: list[float]) -> str | None:
+def _format_99_price(raw_val: float) -> str:
+    clamped = max(9.99, min(999.99, raw_val))
+    pounds = max(9, int(round(clamped)) - 1) if clamped % 1 < 0.5 else int(round(clamped))
+    return f"{pounds}.99"
+
+
+def _compute_tier_price(prices: list[float], pricing_mode: str = "mid") -> str | None:
     if not prices:
         return None
     sorted_p = sorted(prices)
     if len(sorted_p) >= 6:
         trim = max(1, len(sorted_p) // 10)
-        trimmed = sorted_p[trim:-trim]
+        pool = sorted_p[trim:-trim]
     else:
-        trimmed = sorted_p
-    median_val = statistics.median(trimmed or sorted_p)
-    clamped = max(9.99, min(999.99, median_val))
-    pounds = max(9, int(round(clamped)) - 1) if clamped % 1 < 0.5 else int(round(clamped))
-    return f"{pounds}.99"
+        pool = sorted_p
+    pool = pool or sorted_p
+
+    mode = normalize_pricing_mode(pricing_mode)
+    if mode == "low":
+        idx = max(0, (len(pool) - 1) // 4)
+        target = pool[idx]
+    elif mode == "high":
+        idx = min(len(pool) - 1, (3 * (len(pool) - 1)) // 4)
+        target = pool[idx]
+    else:
+        target = statistics.median(pool)
+
+    return _format_99_price(float(target))
 
 
 def estimate_auto_price(
@@ -394,6 +420,7 @@ def estimate_auto_price(
     engine: str | None,
     title: str,
     mpn: str,
+    pricing_mode: str = "mid",
     cache: dict[str, str] | None = None,
     log_callback=None,
 ) -> str:
@@ -401,12 +428,13 @@ def estimate_auto_price(
     if not auto_pricing:
         return DEFAULT_START_PRICE
 
+    mode = normalize_pricing_mode(pricing_mode)
     query = _build_comp_query(brand, model, engine, title, mpn)
     if not query:
         log(f"   [AUTO PRICE FALLBACK] Empty query; defaulting to £{DEFAULT_START_PRICE}")
         return DEFAULT_START_PRICE
 
-    cache_key = query.lower()
+    cache_key = f"{mode}:{query.lower()}"
     if cache is not None and cache_key in cache:
         return cache[cache_key]
 
@@ -420,9 +448,9 @@ def estimate_auto_price(
             prices = _fetch_gemini_uk_comp_prices(brand, model, engine, title, mpn)
             source_label = "Gemini Search"
 
-        estimated = _compute_trimmed_median_price(prices)
+        estimated = _compute_tier_price(prices, pricing_mode=mode)
         if estimated:
-            log(f"   [AUTO PRICE] ({source_label}) Query '{query}' -> £{estimated} (from {len(prices)} comps)")
+            log(f"   [AUTO PRICE] ({source_label} | mode={mode}) Query '{query}' -> £{estimated} (from {len(prices)} comps)")
             if cache is not None:
                 cache[cache_key] = estimated
             return estimated
@@ -446,6 +474,7 @@ def run_batch(
     shipping_policy="GSP_AUTO",
     schedule_delay="2w",
     auto_pricing=False,
+    pricing_mode="mid",
     log_callback=None,
 ):
     log = log_callback or (lambda msg: None)
@@ -460,6 +489,7 @@ def run_batch(
     shipping_profile_name = resolve_shipping_profile_name(shipping_policy)
     schedule_time_value = compute_schedule_time(schedule_delay)
     use_auto_pricing = bool(auto_pricing)
+    active_pricing_mode = normalize_pricing_mode(pricing_mode)
     price_cache: dict[str, str] = {}
 
     log(f"[INFO] Scanning {len(images)} photos for SKU end-markers...")
@@ -548,6 +578,7 @@ def run_batch(
                 engine=locked_engine,
                 title=final_ebay_title,
                 mpn=mpn,
+                pricing_mode=active_pricing_mode,
                 cache=price_cache,
                 log_callback=log,
             )
