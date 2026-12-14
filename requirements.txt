@@ -5,3 +5,4 @@ pillow
 google-genai
 requests
 psycopg[binary]
+email-validator
