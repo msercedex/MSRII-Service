@@ -340,6 +340,38 @@ def _fetch_external_uk_comp_prices(query: str) -> list[float]:
     return prices
 
 
+def _fetch_gemini_uk_comp_prices(brand: str, model: str | None, engine: str | None, title: str, mpn: str) -> list[float]:
+    query = _build_comp_query(brand, model, engine, title, mpn)
+    if not query:
+        return []
+
+    prompt = (
+        f"Search current UK automotive listings (GBP / ebay.co.uk) for used part: '{query}'.\n"
+        f"Return up to 10 realistic used UK listing prices in GBP (numbers only, e.g. [24.99, 35.00, 49.99]) "
+        f"for this specific part and vehicle model. Exclude brand-new prices, bulk lots, and broken/spares-only items.\n"
+        f'Respond strictly as JSON: {{"prices": [number, ...]}}'
+    )
+    try:
+        response = client.models.generate_content(
+            model=MODEL_NAME,
+            contents=[prompt],
+            config=types.GenerateContentConfig(temperature=0.1, tools=[{"google_search": {}}]),
+        )
+        data = json.loads(clean_json_response(response.text))
+        raw_list = data.get("prices") or []
+        prices: list[float] = []
+        for entry in raw_list:
+            try:
+                val = float(str(entry).replace("£", "").replace(",", "").strip())
+                if 5.0 <= val <= 2500.0:
+                    prices.append(val)
+            except (TypeError, ValueError):
+                continue
+        return prices
+    except Exception:
+        return []
+
+
 def _compute_trimmed_median_price(prices: list[float]) -> str | None:
     if not prices:
         return None
@@ -371,6 +403,7 @@ def estimate_auto_price(
 
     query = _build_comp_query(brand, model, engine, title, mpn)
     if not query:
+        log(f"   [AUTO PRICE FALLBACK] Empty query; defaulting to £{DEFAULT_START_PRICE}")
         return DEFAULT_START_PRICE
 
     cache_key = query.lower()
@@ -379,14 +412,22 @@ def estimate_auto_price(
 
     try:
         prices = _fetch_ebay_browse_gbp_prices(query)
+        source_label = "eBay Browse API"
         if not prices:
             prices = _fetch_external_uk_comp_prices(query)
+            source_label = "Search/Scraper API"
+        if not prices:
+            prices = _fetch_gemini_uk_comp_prices(brand, model, engine, title, mpn)
+            source_label = "Gemini Search"
+
         estimated = _compute_trimmed_median_price(prices)
         if estimated:
-            log(f"   [AUTO PRICE] Query '{query}' -> £{estimated} (from {len(prices)} comps)")
+            log(f"   [AUTO PRICE] ({source_label}) Query '{query}' -> £{estimated} (from {len(prices)} comps)")
             if cache is not None:
                 cache[cache_key] = estimated
             return estimated
+
+        log(f"   [AUTO PRICE FALLBACK] No UK comps found for '{query}'; defaulting to £{DEFAULT_START_PRICE}")
     except Exception as exc:
         log(f"   [AUTO PRICE FALLBACK] Query '{query}' error ({exc}); defaulting to £{DEFAULT_START_PRICE}")
 
