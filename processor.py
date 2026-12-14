@@ -636,4 +636,4 @@ def run_batch(
                 "ScheduleTime": schedule_time_value,
             })
 
-    return str(out_csv_path)
+    return str(out_csv_path), total_sets
