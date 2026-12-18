@@ -91,9 +91,10 @@ def get_current_user(authorization: str | None = Header(default=None)) -> dict:
             cur.execute(
                 """
                 SELECT id, email, role, business_name, contact_name, phone,
-                       stripe_customer_id, has_payment_method, monthly_fee_gbp,
-                       parts_processed, batches_processed, per_part_earned_gbp,
-                       total_earned_gbp, created_at
+                       stripe_customer_id, has_payment_method, free_test_used,
+                       free_item_credits, monthly_fee_gbp, parts_processed,
+                       batches_processed, per_part_earned_gbp, total_earned_gbp,
+                       created_at
                 FROM users
                 WHERE id = %s
                 """,
