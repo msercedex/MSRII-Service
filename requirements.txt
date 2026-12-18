@@ -6,3 +6,4 @@ google-genai
 requests
 psycopg[binary]
 email-validator
+stripe
