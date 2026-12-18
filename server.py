@@ -10,13 +10,15 @@ from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, Upload
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, EmailStr
+from starlette.background import BackgroundTask
 
 from processor import run_batch
 from db import (
+    DEFAULT_FREE_ITEM_CREDITS,
     MONTHLY_FEE_GBP,
     PER_PART_RATE_GBP,
     compute_time_saved,
-    consume_free_item_credits,
+    consume_free_item_credits_up_to,
     consume_paid_batch_session,
     get_connection,
     get_paid_batch_session,
@@ -33,8 +35,6 @@ from auth import (
     seed_admin_if_configured,
     verify_password,
 )
-
-FREE_TEST_MAX_ITEMS = 5
 
 
 def _get_stripe_secret() -> str:
@@ -80,9 +80,10 @@ def sync_admin_from_env():
                 cur.execute(
                     """
                     INSERT INTO users (
-                        email, password_hash, role, business_name, contact_name, phone, monthly_fee_gbp
+                        email, password_hash, role, business_name, contact_name, phone,
+                        free_item_credits, monthly_fee_gbp
                     )
-                    VALUES (%s, %s, 'admin', 'MSR Marketing', 'Super Admin', '', 0.0)
+                    VALUES (%s, %s, 'admin', 'MSR Marketing', 'Super Admin', '', 0, 0.0)
                     """,
                     (admin_email, pw_hash),
                 )
@@ -149,7 +150,6 @@ def _build_user_profile_payload(user_row: dict) -> dict:
     monthly_fee = float(user_row.get("monthly_fee_gbp") or MONTHLY_FEE_GBP)
     total_earned = float(user_row.get("total_earned_gbp") or per_part_earned)
     is_admin = (user_row.get("role") or "").lower() == "admin"
-    free_test_eligible = (not is_admin) and (batches_count == 0) and (not free_test_used)
 
     return {
         "id": user_row["id"],
@@ -161,8 +161,8 @@ def _build_user_profile_payload(user_row: dict) -> dict:
         "stripe_customer_id": user_row.get("stripe_customer_id"),
         "has_payment_method": bool(user_row.get("has_payment_method")),
         "free_test_used": free_test_used,
-        "free_test_eligible": free_test_eligible,
-        "free_test_max_items": FREE_TEST_MAX_ITEMS,
+        "free_test_eligible": (not is_admin) and free_item_credits > 0,
+        "free_test_max_items": DEFAULT_FREE_ITEM_CREDITS,
         "free_item_credits": free_item_credits,
         "price_per_part_gbp": round(_get_price_per_part_gbp(), 2),
         "monthly_fee_gbp": round(monthly_fee, 2),
@@ -174,7 +174,11 @@ def _build_user_profile_payload(user_row: dict) -> dict:
     }
 
 
-def _create_batch_checkout_session(user: dict, parts_count: int) -> dict:
+def _create_batch_checkout_session(
+    user: dict,
+    parts_count: int,
+    billable_count: Optional[int] = None,
+) -> dict:
     secret = _get_stripe_secret()
     if not secret:
         raise HTTPException(
@@ -182,14 +186,21 @@ def _create_batch_checkout_session(user: dict, parts_count: int) -> dict:
             detail="Stripe is not configured on the server yet (missing STRIPE_SECRET_KEY).",
         )
 
-    count = int(parts_count)
-    if count < 1 or count > 500:
-        raise HTTPException(status_code=400, detail="parts_count must be between 1 and 500.")
+    total_parts = int(parts_count)
+    charge_qty = int(billable_count if billable_count is not None else parts_count)
+    if total_parts < 1 or total_parts > 500 or charge_qty < 1 or charge_qty > 500:
+        raise HTTPException(status_code=400, detail="Item count must be between 1 and 500.")
 
     unit_rate = _get_price_per_part_gbp()
     unit_amount_pence = int(round(unit_rate * 100))
-    amount_gbp = round((unit_amount_pence * count) / 100, 2)
+    amount_gbp = round((unit_amount_pence * charge_qty) / 100, 2)
     frontend_url = _get_frontend_url()
+
+    description = (
+        f"Batch of {total_parts} items minus free credits ({charge_qty} billable)"
+        if charge_qty != total_parts
+        else "eBay CSV batch processing credit (consumed on download)"
+    )
 
     stripe.api_key = secret
     params = {
@@ -201,16 +212,17 @@ def _create_batch_checkout_session(user: dict, parts_count: int) -> dict:
                     "currency": "gbp",
                     "unit_amount": unit_amount_pence,
                     "product_data": {
-                        "name": f"MSR Inventory Intelligence Batch ({count} items)",
-                        "description": "eBay CSV batch processing credit (consumed on download)",
+                        "name": f"MSR Inventory Intelligence Batch ({charge_qty} billable items)",
+                        "description": description,
                     },
                 },
-                "quantity": count,
+                "quantity": charge_qty,
             }
         ],
         "metadata": {
             "user_id": str(user["id"]),
-            "parts_count": str(count),
+            "parts_count": str(charge_qty),
+            "batch_parts_count": str(total_parts),
             "amount_gbp": f"{amount_gbp:.2f}",
         },
         "success_url": f"{frontend_url}/?paid_session={{CHECKOUT_SESSION_ID}}",
@@ -223,7 +235,8 @@ def _create_batch_checkout_session(user: dict, parts_count: int) -> dict:
     return {
         "session_id": session.id,
         "checkout_url": session.url,
-        "parts_count": count,
+        "parts_count": total_parts,
+        "billable_count": charge_qty,
         "amount_gbp": amount_gbp,
     }
 
@@ -248,9 +261,10 @@ def register(payload: RegisterRequest):
             cur.execute(
                 """
                 INSERT INTO users (
-                    email, password_hash, role, business_name, contact_name, phone, monthly_fee_gbp
+                    email, password_hash, role, business_name, contact_name, phone,
+                    free_item_credits, monthly_fee_gbp
                 )
-                VALUES (%s, %s, 'user', %s, %s, %s, %s)
+                VALUES (%s, %s, 'user', %s, %s, %s, %s, %s)
                 RETURNING id, email, role, business_name, contact_name, phone,
                           stripe_customer_id, has_payment_method, free_test_used,
                           free_item_credits, monthly_fee_gbp, parts_processed,
@@ -262,6 +276,7 @@ def register(payload: RegisterRequest):
                     payload.business_name.strip(),
                     payload.contact_name.strip(),
                     payload.phone.strip(),
+                    DEFAULT_FREE_ITEM_CREDITS,
                     MONTHLY_FEE_GBP,
                 ),
             )
@@ -326,7 +341,23 @@ def create_checkout_batch(
     payload: CheckoutBatchRequest,
     current_user: dict = Depends(get_current_user),
 ):
-    return _create_batch_checkout_session(current_user, payload.parts_count)
+    is_admin = (current_user.get("role") or "").lower() == "admin"
+    available_credits = 0 if is_admin else max(0, int(current_user.get("free_item_credits") or 0))
+    billable_count = max(0, int(payload.parts_count) - available_credits)
+    if billable_count == 0:
+        return {
+            "session_id": None,
+            "checkout_url": None,
+            "parts_count": int(payload.parts_count),
+            "billable_count": 0,
+            "amount_gbp": 0.0,
+            "covered_by_credits": True,
+        }
+    return _create_batch_checkout_session(
+        current_user,
+        parts_count=payload.parts_count,
+        billable_count=billable_count,
+    )
 
 
 @app.post("/api/billing/setup-intent")
@@ -334,7 +365,7 @@ def create_billing_setup(
     parts_count: int = 5,
     current_user: dict = Depends(get_current_user),
 ):
-    return _create_batch_checkout_session(current_user, parts_count)
+    return _create_batch_checkout_session(current_user, parts_count=parts_count)
 
 
 @app.post("/api/billing/webhook")
@@ -515,67 +546,52 @@ async def process_batch(
 
     uploaded_count = len(files)
     is_admin = (current_user.get("role") or "").lower() == "admin"
-    batches_count = int(current_user.get("batches_processed") or 0)
-    free_test_used = bool(current_user.get("free_test_used"))
-    free_item_credits = int(current_user.get("free_item_credits") or 0)
-
-    is_free_test = (not is_admin) and (batches_count == 0) and (not free_test_used)
-    used_gifted_credits = False
+    available_credits = 0 if is_admin else max(0, int(current_user.get("free_item_credits") or 0))
+    credits_to_use = min(uploaded_count, available_credits)
+    billable_count = 0 if is_admin else max(0, uploaded_count - credits_to_use)
     paid_session = None
 
-    if not is_admin:
-        if is_free_test:
-            if uploaded_count > FREE_TEST_MAX_ITEMS:
-                checkout_info = None
-                if _get_stripe_secret():
-                    try:
-                        checkout_info = _create_batch_checkout_session(current_user, uploaded_count)
-                    except HTTPException:
-                        checkout_info = None
-                return JSONResponse(
-                    status_code=402,
-                    content={
-                        "detail": f"Your first free test is limited to {FREE_TEST_MAX_ITEMS} items maximum. Payment is required for larger batches.",
-                        "reason": "free_test_limit_exceeded",
-                        "max_free_items": FREE_TEST_MAX_ITEMS,
-                        "checkout_url": checkout_info["checkout_url"] if checkout_info else None,
-                        "session_id": checkout_info["session_id"] if checkout_info else None,
-                    },
-                )
-        elif free_item_credits >= uploaded_count:
-            used_gifted_credits = True
-        else:
-            clean_session_id = (paid_session_id or "").strip()
-            if not clean_session_id:
-                checkout_info = None
-                if _get_stripe_secret():
-                    try:
-                        checkout_info = _create_batch_checkout_session(current_user, uploaded_count)
-                    except HTTPException:
-                        checkout_info = None
-                return JSONResponse(
-                    status_code=402,
-                    content={
-                        "detail": "Payment is required before processing and downloading this batch.",
-                        "reason": "payment_required",
-                        "parts_count": uploaded_count,
-                        "free_item_credits": free_item_credits,
-                        "checkout_url": checkout_info["checkout_url"] if checkout_info else None,
-                        "session_id": checkout_info["session_id"] if checkout_info else None,
-                    },
-                )
+    if billable_count > 0:
+        clean_session_id = (paid_session_id or "").strip()
+        if not clean_session_id:
+            checkout_info = None
+            if _get_stripe_secret():
+                try:
+                    checkout_info = _create_batch_checkout_session(
+                        current_user,
+                        parts_count=uploaded_count,
+                        billable_count=billable_count,
+                    )
+                except HTTPException:
+                    checkout_info = None
+            return JSONResponse(
+                status_code=402,
+                content={
+                    "detail": (
+                        f"Batch has {uploaded_count} items ({credits_to_use} covered by free credits, "
+                        f"{billable_count} require payment)."
+                    ),
+                    "reason": "payment_required",
+                    "parts_count": uploaded_count,
+                    "credits_to_use": credits_to_use,
+                    "billable_count": billable_count,
+                    "free_item_credits": available_credits,
+                    "checkout_url": checkout_info["checkout_url"] if checkout_info else None,
+                    "session_id": checkout_info["session_id"] if checkout_info else None,
+                },
+            )
 
-            paid_session = get_paid_batch_session(clean_session_id, current_user["id"])
-            if not paid_session or paid_session.get("consumed"):
-                raise HTTPException(
-                    status_code=402,
-                    detail="Paid checkout session was not confirmed by webhook or has already been used.",
-                )
-            if int(paid_session.get("parts_count") or 0) < uploaded_count:
-                raise HTTPException(
-                    status_code=402,
-                    detail=f"Paid session covers {paid_session['parts_count']} items, but {uploaded_count} were uploaded.",
-                )
+        paid_session = get_paid_batch_session(clean_session_id, current_user["id"])
+        if not paid_session or paid_session.get("consumed"):
+            raise HTTPException(
+                status_code=402,
+                detail="Paid checkout session was not confirmed by webhook or has already been used.",
+            )
+        if int(paid_session.get("parts_count") or 0) < billable_count:
+            raise HTTPException(
+                status_code=402,
+                detail=f"Paid session covers {paid_session['parts_count']} billable items, but {billable_count} are needed.",
+            )
 
     job_dir = Path(tempfile.mkdtemp(prefix="msr_batch_"))
     input_dir = job_dir / "photos"
@@ -605,35 +621,54 @@ async def process_batch(
             pricing_mode=pricing_mode,
             log_callback=print,
         )
-        if used_gifted_credits and int(parts_count) > free_item_credits:
-            raise HTTPException(
-                status_code=402,
-                detail=f"Batch detected {parts_count} parts, which exceeds your {free_item_credits} gifted free-item credits.",
-            )
-        if paid_session and int(parts_count) > int(paid_session.get("parts_count") or 0):
-            raise HTTPException(
-                status_code=402,
-                detail=f"Batch detected {parts_count} parts, which exceeds your paid session allowance of {paid_session['parts_count']}.",
-            )
+
+        detected_parts = int(parts_count or 0)
+        actual_credits_to_use = 0 if is_admin else min(detected_parts, available_credits)
+        actual_billable_parts = 0 if is_admin else max(0, detected_parts - actual_credits_to_use)
+
+        if actual_billable_parts > 0:
+            if not paid_session or paid_session.get("consumed"):
+                raise HTTPException(
+                    status_code=402,
+                    detail=(
+                        f"Batch detected {detected_parts} parts ({actual_billable_parts} beyond your "
+                        f"{available_credits} free credits), requiring payment."
+                    ),
+                )
+            if int(paid_session.get("parts_count") or 0) < actual_billable_parts:
+                raise HTTPException(
+                    status_code=402,
+                    detail=(
+                        f"Batch detected {detected_parts} parts ({actual_billable_parts} billable), "
+                        f"which exceeds your paid session allowance of {paid_session['parts_count']}."
+                    ),
+                )
+
+        credit_result = (
+            {"used": 0, "remaining": available_credits}
+            if is_admin
+            else consume_free_item_credits_up_to(current_user["id"], detected_parts)
+        )
 
         usage_result = record_batch_usage(
             user_id=current_user["id"],
             make=make,
             model=model,
             engine=engine,
-            parts_count=parts_count,
+            parts_count=detected_parts,
             auto_pricing=use_auto_pricing,
             pricing_mode=pricing_mode,
-            mark_free_test_used=is_free_test,
-            waive_charge=(is_admin or is_free_test or used_gifted_credits),
+            mark_free_test_used=(not is_admin and credit_result["used"] > 0),
+            billable_parts_count=actual_billable_parts,
+            waive_charge=is_admin,
         )
-        if used_gifted_credits:
-            consume_free_item_credits(current_user["id"], int(parts_count))
-        elif paid_session:
+        if paid_session:
             consume_paid_batch_session(paid_session["session_id"], current_user["id"])
     except HTTPException:
+        shutil.rmtree(job_dir, ignore_errors=True)
         raise
     except Exception as exc:
+        shutil.rmtree(job_dir, ignore_errors=True)
         raise HTTPException(status_code=500, detail=str(exc))
 
     time_saved_range = usage_result["user_stats"]["time_saved"]["range_label"]
@@ -647,4 +682,5 @@ async def process_batch(
         media_type="text/csv",
         filename="eBay_Scheduled_Listings_Upload.csv",
         headers=headers,
+        background=BackgroundTask(shutil.rmtree, job_dir, ignore_errors=True),
     )
