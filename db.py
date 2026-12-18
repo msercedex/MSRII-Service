@@ -29,6 +29,7 @@ def init_db():
                     stripe_customer_id TEXT,
                     has_payment_method BOOLEAN NOT NULL DEFAULT FALSE,
                     free_test_used BOOLEAN NOT NULL DEFAULT FALSE,
+                    free_item_credits INTEGER NOT NULL DEFAULT 0,
                     monthly_fee_gbp NUMERIC(10, 2) NOT NULL DEFAULT 0.00,
                     parts_processed INTEGER NOT NULL DEFAULT 0,
                     batches_processed INTEGER NOT NULL DEFAULT 0,
@@ -42,7 +43,8 @@ def init_db():
                 ALTER TABLE users
                     ADD COLUMN IF NOT EXISTS stripe_customer_id TEXT,
                     ADD COLUMN IF NOT EXISTS has_payment_method BOOLEAN NOT NULL DEFAULT FALSE,
-                    ADD COLUMN IF NOT EXISTS free_test_used BOOLEAN NOT NULL DEFAULT FALSE;
+                    ADD COLUMN IF NOT EXISTS free_test_used BOOLEAN NOT NULL DEFAULT FALSE,
+                    ADD COLUMN IF NOT EXISTS free_item_credits INTEGER NOT NULL DEFAULT 0;
             """)
 
             cur.execute("""
@@ -103,6 +105,46 @@ def compute_time_saved(parts_count: int) -> dict:
         "avg_hours": round(avg_seconds / 3600, 2),
         "range_label": f"{round(min_seconds / 60, 1)}–{round(max_seconds / 60, 1)} mins",
     }
+
+
+def grant_free_item_credits(user_id: int, credits: int) -> dict | None:
+    amount = int(credits)
+    if amount <= 0:
+        raise ValueError("credits must be positive.")
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE users
+                SET free_item_credits = free_item_credits + %s
+                WHERE id = %s
+                RETURNING id, email, free_item_credits
+                """,
+                (amount, int(user_id)),
+            )
+            row = cur.fetchone()
+        conn.commit()
+    return row
+
+
+def consume_free_item_credits(user_id: int, count: int) -> int | None:
+    needed = int(count)
+    if needed <= 0:
+        return 0
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE users
+                SET free_item_credits = free_item_credits - %s
+                WHERE id = %s AND free_item_credits >= %s
+                RETURNING free_item_credits
+                """,
+                (needed, int(user_id), needed),
+            )
+            row = cur.fetchone()
+        conn.commit()
+    return int(row["free_item_credits"]) if row else None
 
 
 def upsert_paid_batch_session(
@@ -179,12 +221,13 @@ def record_batch_usage(
     auto_pricing: bool,
     pricing_mode: str,
     mark_free_test_used: bool = False,
+    waive_charge: bool = False,
 ) -> dict:
     parts = max(0, int(parts_count or 0))
     clean_make = (make or "").strip() or "Unspecified"
     clean_model = (model or "").strip() or "Unspecified"
     clean_engine = (engine or "").strip()
-    per_part_charge = round(parts * PER_PART_RATE_GBP, 2)
+    per_part_charge = 0.0 if waive_charge else round(parts * PER_PART_RATE_GBP, 2)
 
     with get_connection() as conn:
         with conn.cursor() as cur:
@@ -219,7 +262,8 @@ def record_batch_usage(
                     total_earned_gbp = total_earned_gbp + %s,
                     free_test_used = CASE WHEN %s THEN TRUE ELSE free_test_used END
                 WHERE id = %s
-                RETURNING parts_processed, batches_processed, per_part_earned_gbp, total_earned_gbp, monthly_fee_gbp, free_test_used
+                RETURNING parts_processed, batches_processed, per_part_earned_gbp,
+                          total_earned_gbp, monthly_fee_gbp, free_test_used, free_item_credits
                 """,
                 (parts, per_part_charge, per_part_charge, bool(mark_free_test_used), user_id),
             )
@@ -247,6 +291,7 @@ def record_batch_usage(
             "parts_processed": user_stats["parts_processed"],
             "batches_processed": user_stats["batches_processed"],
             "free_test_used": bool(user_stats["free_test_used"]),
+            "free_item_credits": int(user_stats["free_item_credits"] or 0),
             "per_part_earned_gbp": float(user_stats["per_part_earned_gbp"]),
             "monthly_fee_gbp": float(user_stats["monthly_fee_gbp"]),
             "total_earned_gbp": float(user_stats["total_earned_gbp"]),
