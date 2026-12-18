@@ -6,6 +6,7 @@ from psycopg.rows import dict_row
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 PER_PART_RATE_GBP = float(os.getenv("PER_PART_RATE_GBP", os.getenv("PRICE_PER_PART_GBP", "0.50")))
 MONTHLY_FEE_GBP = float(os.getenv("MONTHLY_FEE_GBP", "0.00"))
+DEFAULT_FREE_ITEM_CREDITS = int(os.getenv("DEFAULT_FREE_ITEM_CREDITS", "5"))
 
 
 def get_connection():
@@ -17,7 +18,7 @@ def get_connection():
 def init_db():
     with get_connection() as conn:
         with conn.cursor() as cur:
-            cur.execute("""
+            cur.execute(f"""
                 CREATE TABLE IF NOT EXISTS users (
                     id SERIAL PRIMARY KEY,
                     email TEXT UNIQUE NOT NULL,
@@ -29,7 +30,7 @@ def init_db():
                     stripe_customer_id TEXT,
                     has_payment_method BOOLEAN NOT NULL DEFAULT FALSE,
                     free_test_used BOOLEAN NOT NULL DEFAULT FALSE,
-                    free_item_credits INTEGER NOT NULL DEFAULT 0,
+                    free_item_credits INTEGER NOT NULL DEFAULT {DEFAULT_FREE_ITEM_CREDITS},
                     monthly_fee_gbp NUMERIC(10, 2) NOT NULL DEFAULT 0.00,
                     parts_processed INTEGER NOT NULL DEFAULT 0,
                     batches_processed INTEGER NOT NULL DEFAULT 0,
@@ -39,12 +40,12 @@ def init_db():
                 );
             """)
 
-            cur.execute("""
+            cur.execute(f"""
                 ALTER TABLE users
                     ADD COLUMN IF NOT EXISTS stripe_customer_id TEXT,
                     ADD COLUMN IF NOT EXISTS has_payment_method BOOLEAN NOT NULL DEFAULT FALSE,
                     ADD COLUMN IF NOT EXISTS free_test_used BOOLEAN NOT NULL DEFAULT FALSE,
-                    ADD COLUMN IF NOT EXISTS free_item_credits INTEGER NOT NULL DEFAULT 0;
+                    ADD COLUMN IF NOT EXISTS free_item_credits INTEGER NOT NULL DEFAULT {DEFAULT_FREE_ITEM_CREDITS};
             """)
 
             cur.execute("""
@@ -127,7 +128,47 @@ def grant_free_item_credits(user_id: int, credits: int) -> dict | None:
     return row
 
 
+def consume_free_item_credits_up_to(user_id: int, count: int) -> dict:
+    """Atomically deduct up to `count` free item credits and return exact usage."""
+    needed = max(0, int(count or 0))
+    if needed == 0:
+        return {"used": 0, "remaining": 0}
+
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT free_item_credits
+                FROM users
+                WHERE id = %s
+                FOR UPDATE
+                """,
+                (int(user_id),),
+            )
+            row = cur.fetchone()
+            if not row:
+                return {"used": 0, "remaining": 0}
+
+            current_credits = max(0, int(row.get("free_item_credits") or 0))
+            used = min(current_credits, needed)
+            remaining = current_credits - used
+
+            if used > 0:
+                cur.execute(
+                    """
+                    UPDATE users
+                    SET free_item_credits = %s
+                    WHERE id = %s
+                    """,
+                    (remaining, int(user_id)),
+                )
+        conn.commit()
+
+    return {"used": used, "remaining": remaining}
+
+
 def consume_free_item_credits(user_id: int, count: int) -> int | None:
+    """Backwards-compatible strict deduction (kept for callers expecting all-or-nothing)."""
     needed = int(count)
     if needed <= 0:
         return 0
@@ -221,13 +262,22 @@ def record_batch_usage(
     auto_pricing: bool,
     pricing_mode: str,
     mark_free_test_used: bool = False,
+    billable_parts_count: int | None = None,
     waive_charge: bool = False,
 ) -> dict:
     parts = max(0, int(parts_count or 0))
     clean_make = (make or "").strip() or "Unspecified"
     clean_model = (model or "").strip() or "Unspecified"
     clean_engine = (engine or "").strip()
-    per_part_charge = 0.0 if waive_charge else round(parts * PER_PART_RATE_GBP, 2)
+
+    if waive_charge:
+        billable_parts = 0
+    elif billable_parts_count is not None:
+        billable_parts = max(0, min(parts, int(billable_parts_count)))
+    else:
+        billable_parts = parts
+
+    per_part_charge = round(billable_parts * PER_PART_RATE_GBP, 2)
 
     with get_connection() as conn:
         with conn.cursor() as cur:
@@ -286,6 +336,7 @@ def record_batch_usage(
     return {
         "batch_id": batch_row["id"],
         "parts_added": parts,
+        "billable_parts_count": billable_parts,
         "per_part_charge_gbp": float(per_part_charge),
         "user_stats": {
             "parts_processed": user_stats["parts_processed"],
