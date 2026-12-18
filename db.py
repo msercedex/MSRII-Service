@@ -1,11 +1,10 @@
 import os
-import json
 from datetime import datetime, timezone
 import psycopg
 from psycopg.rows import dict_row
 
 DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
-PER_PART_RATE_GBP = float(os.getenv("PER_PART_RATE_GBP", "0.50"))
+PER_PART_RATE_GBP = float(os.getenv("PER_PART_RATE_GBP", os.getenv("PRICE_PER_PART_GBP", "0.50")))
 MONTHLY_FEE_GBP = float(os.getenv("MONTHLY_FEE_GBP", "0.00"))
 
 
@@ -29,6 +28,7 @@ def init_db():
                     phone TEXT NOT NULL DEFAULT '',
                     stripe_customer_id TEXT,
                     has_payment_method BOOLEAN NOT NULL DEFAULT FALSE,
+                    free_test_used BOOLEAN NOT NULL DEFAULT FALSE,
                     monthly_fee_gbp NUMERIC(10, 2) NOT NULL DEFAULT 0.00,
                     parts_processed INTEGER NOT NULL DEFAULT 0,
                     batches_processed INTEGER NOT NULL DEFAULT 0,
@@ -36,6 +36,13 @@ def init_db():
                     total_earned_gbp NUMERIC(10, 2) NOT NULL DEFAULT 0.00,
                     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
                 );
+            """)
+
+            cur.execute("""
+                ALTER TABLE users
+                    ADD COLUMN IF NOT EXISTS stripe_customer_id TEXT,
+                    ADD COLUMN IF NOT EXISTS has_payment_method BOOLEAN NOT NULL DEFAULT FALSE,
+                    ADD COLUMN IF NOT EXISTS free_test_used BOOLEAN NOT NULL DEFAULT FALSE;
             """)
 
             cur.execute("""
@@ -66,6 +73,18 @@ def init_db():
                     UNIQUE (user_id, make, model, engine)
                 );
             """)
+
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS paid_batch_sessions (
+                    session_id TEXT PRIMARY KEY,
+                    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    parts_count INTEGER NOT NULL,
+                    amount_gbp NUMERIC(10, 2) NOT NULL,
+                    consumed BOOLEAN NOT NULL DEFAULT FALSE,
+                    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                    consumed_at TIMESTAMPTZ
+                );
+            """)
         conn.commit()
 
 
@@ -86,6 +105,71 @@ def compute_time_saved(parts_count: int) -> dict:
     }
 
 
+def upsert_paid_batch_session(
+    session_id: str,
+    user_id: int,
+    parts_count: int,
+    amount_gbp: float,
+    stripe_customer_id: str | None = None,
+):
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO paid_batch_sessions (session_id, user_id, parts_count, amount_gbp, consumed)
+                VALUES (%s, %s, %s, %s, FALSE)
+                ON CONFLICT (session_id) DO NOTHING
+                """,
+                (session_id, int(user_id), int(parts_count), round(float(amount_gbp), 2)),
+            )
+            cur.execute(
+                """
+                UPDATE users
+                SET has_payment_method = TRUE,
+                    stripe_customer_id = COALESCE(%s, stripe_customer_id)
+                WHERE id = %s
+                """,
+                (stripe_customer_id, int(user_id)),
+            )
+        conn.commit()
+
+
+def get_paid_batch_session(session_id: str, user_id: int) -> dict | None:
+    if not session_id:
+        return None
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT session_id, user_id, parts_count, amount_gbp, consumed, created_at, consumed_at
+                FROM paid_batch_sessions
+                WHERE session_id = %s AND user_id = %s
+                """,
+                (session_id.strip(), int(user_id)),
+            )
+            return cur.fetchone()
+
+
+def consume_paid_batch_session(session_id: str, user_id: int) -> bool:
+    if not session_id:
+        return False
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE paid_batch_sessions
+                SET consumed = TRUE,
+                    consumed_at = NOW()
+                WHERE session_id = %s AND user_id = %s AND consumed = FALSE
+                RETURNING session_id
+                """,
+                (session_id.strip(), int(user_id)),
+            )
+            row = cur.fetchone()
+        conn.commit()
+    return row is not None
+
+
 def record_batch_usage(
     user_id: int,
     make: str,
@@ -94,6 +178,7 @@ def record_batch_usage(
     parts_count: int,
     auto_pricing: bool,
     pricing_mode: str,
+    mark_free_test_used: bool = False,
 ) -> dict:
     parts = max(0, int(parts_count or 0))
     clean_make = (make or "").strip() or "Unspecified"
@@ -131,11 +216,12 @@ def record_batch_usage(
                 SET parts_processed = parts_processed + %s,
                     batches_processed = batches_processed + 1,
                     per_part_earned_gbp = per_part_earned_gbp + %s,
-                    total_earned_gbp = total_earned_gbp + %s
+                    total_earned_gbp = total_earned_gbp + %s,
+                    free_test_used = CASE WHEN %s THEN TRUE ELSE free_test_used END
                 WHERE id = %s
-                RETURNING parts_processed, batches_processed, per_part_earned_gbp, total_earned_gbp, monthly_fee_gbp
+                RETURNING parts_processed, batches_processed, per_part_earned_gbp, total_earned_gbp, monthly_fee_gbp, free_test_used
                 """,
-                (parts, per_part_charge, per_part_charge, user_id),
+                (parts, per_part_charge, per_part_charge, bool(mark_free_test_used), user_id),
             )
             user_stats = cur.fetchone()
 
@@ -160,6 +246,7 @@ def record_batch_usage(
         "user_stats": {
             "parts_processed": user_stats["parts_processed"],
             "batches_processed": user_stats["batches_processed"],
+            "free_test_used": bool(user_stats["free_test_used"]),
             "per_part_earned_gbp": float(user_stats["per_part_earned_gbp"]),
             "monthly_fee_gbp": float(user_stats["monthly_fee_gbp"]),
             "total_earned_gbp": float(user_stats["total_earned_gbp"]),
