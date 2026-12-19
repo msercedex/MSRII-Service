@@ -142,9 +142,9 @@ def check_sku_marker(image_path):
     The label card may be laying on a car part, plastic trim, workbench, or floor.
 
     RULES:
-    1. If the photo is focused on a white SKU marker card/tag, return "is_sku": true.
-    2. If the photo is showing an automotive part for sale (e.g. air box, steering tank, door), return "is_sku": false.
-    3. Extract the alphanumeric code written on the card. If the code reads '140', '1-40', 'L40', or 'I40', normalize it to 'I40'.
+1. If the photo is focused on a white SKU marker card/tag, return "is_sku": true.
+2. If the photo is showing an automotive part for sale (e.g. air box, steering tank, door), return "is_sku": false.
+3. Extract the alphanumeric code written on the card. If the code reads '140', '1-40', 'L40', or 'I40', normalize it to 'I40'.
 
     Return JSON strictly as: {"is_sku": true/false, "sku_code": "EXTRACTED_CODE_OR_EMPTY"}
     """
@@ -464,6 +464,20 @@ def estimate_auto_price(
     return DEFAULT_START_PRICE
 
 
+def _emit_progress(progress_callback, percent: int, stage: str, completed: int, total: int):
+    if not progress_callback:
+        return
+    try:
+        progress_callback(
+            max(0, min(100, int(percent))),
+            stage,
+            max(0, int(completed)),
+            max(0, int(total)),
+        )
+    except Exception:
+        pass
+
+
 def run_batch(
     input_dir,
     output_csv,
@@ -476,6 +490,7 @@ def run_batch(
     auto_pricing=False,
     pricing_mode="mid",
     log_callback=None,
+    progress_callback=None,
 ):
     log = log_callback or (lambda msg: None)
     images = get_sorted_images(str(input_dir))
@@ -492,10 +507,13 @@ def run_batch(
     active_pricing_mode = normalize_pricing_mode(pricing_mode)
     price_cache: dict[str, str] = {}
 
-    log(f"[INFO] Scanning {len(images)} photos for SKU end-markers...")
+    total_images = len(images)
+    log(f"[INFO] Scanning {total_images} photos for SKU end-markers...")
+    _emit_progress(progress_callback, 2, f"Scanning SKU markers (0/{total_images})...", 0, total_images)
+
     sets = []
     current_set = []
-    for img_path in images:
+    for img_idx, img_path in enumerate(images, start=1):
         filename = os.path.basename(img_path)
         is_sku, sku_code = check_sku_marker(img_path)
         current_set.append(img_path)
@@ -507,12 +525,22 @@ def run_batch(
         else:
             log(f"   [PART PHOTO] {filename}")
 
+        scan_pct = 2 + int((img_idx / max(1, total_images)) * 28)
+        _emit_progress(
+            progress_callback,
+            scan_pct,
+            f"Scanning SKU markers ({img_idx}/{total_images})...",
+            img_idx,
+            total_images,
+        )
+
     if current_set:
         log("   --> [INFO] Final photos without end card grouped into set.")
         sets.append((current_set, "NOSKU"))
 
     total_sets = len(sets)
     log(f"[SUCCESS] Grouped into {total_sets} part sets. Uploading photos and generating eBay CSV...")
+    _emit_progress(progress_callback, 30, f"Grouped into {total_sets} part sets...", 0, total_sets)
 
     out_csv_path = Path(output_csv)
     out_csv_path.parent.mkdir(parents=True, exist_ok=True)
@@ -545,8 +573,19 @@ def run_batch(
         writer = csv.DictWriter(csv_file, fieldnames=fieldnames)
         writer.writeheader()
 
+        set_span = 70.0 / max(1, total_sets)
+
         for idx, (photo_group, sku) in enumerate(sets, start=1):
+            base_pct = 30.0 + ((idx - 1) * set_span)
             log(f"--- Processing Set {idx} of {total_sets} [SKU: {sku}] ---")
+            _emit_progress(
+                progress_callback,
+                int(base_pct),
+                f"Identifying part {idx}/{total_sets} [SKU: {sku}]...",
+                idx - 1,
+                total_sets,
+            )
+
             meta = evaluate_photo_group(
                 photo_group,
                 sku,
@@ -570,6 +609,14 @@ def run_batch(
             brand_val = meta.get("brand", active_brand)
             mpn = meta.get("mpn", "Does not apply")
             classic_part = meta.get("classic_car_part", "No")
+
+            _emit_progress(
+                progress_callback,
+                int(base_pct + set_span * 0.25),
+                f"Pricing part {idx}/{total_sets}...",
+                idx - 1,
+                total_sets,
+            )
 
             start_price = estimate_auto_price(
                 auto_pricing=use_auto_pricing,
@@ -607,8 +654,17 @@ def run_batch(
             """
 
             pic_urls = []
-            for p_path in photo_group:
+            group_len = max(1, len(photo_group))
+            for p_idx, p_path in enumerate(photo_group, start=1):
                 log(f"   Uploading {os.path.basename(p_path)}...")
+                upload_pct = base_pct + set_span * (0.35 + 0.60 * (p_idx / group_len))
+                _emit_progress(
+                    progress_callback,
+                    int(upload_pct),
+                    f"Uploading photo {p_idx}/{len(photo_group)} for set {idx}/{total_sets}...",
+                    idx - 1,
+                    total_sets,
+                )
                 direct_url = upload_to_imgbb(p_path, log_callback=log)
                 if direct_url:
                     pic_urls.append(direct_url)
@@ -636,4 +692,13 @@ def run_batch(
                 "ScheduleTime": schedule_time_value,
             })
 
+            _emit_progress(
+                progress_callback,
+                int(30.0 + (idx * set_span)),
+                f"Completed part {idx}/{total_sets}...",
+                idx,
+                total_sets,
+            )
+
+    _emit_progress(progress_callback, 100, "CSV ready for download.", total_sets, total_sets)
     return str(out_csv_path), total_sets
