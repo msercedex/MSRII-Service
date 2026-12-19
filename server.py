@@ -671,7 +671,13 @@ async def process_batch(
         shutil.rmtree(job_dir, ignore_errors=True)
         raise HTTPException(status_code=500, detail=str(exc))
 
-    time_saved_range = usage_result["user_stats"]["time_saved"]["range_label"]
+    time_saved_range = (
+        usage_result["user_stats"]["time_saved"]["range_label"]
+        .replace("\u2013", "-")
+        .replace("\u2014", "-")
+        .encode("ascii", "ignore")
+        .decode("ascii")
+    )
     headers = {
         "X-Parts-Processed": str(parts_count),
         "X-Time-Saved-Range": time_saved_range,
