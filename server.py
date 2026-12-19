@@ -1,12 +1,14 @@
 import os
+import uuid
 import shutil
 import tempfile
+import threading
 from pathlib import Path
 from typing import List, Optional
 from contextlib import asynccontextmanager
 
 import stripe
-from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, EmailStr
@@ -53,6 +55,17 @@ def _get_price_per_part_gbp() -> float:
 
 def _get_frontend_url() -> str:
     return (os.getenv("FRONTEND_URL") or "https://msrii.autoaimachine.bid").strip().rstrip("/")
+
+
+BATCH_JOBS: dict[str, dict] = {}
+BATCH_JOBS_LOCK = threading.Lock()
+
+
+def _update_job(job_id: str, **fields):
+    with BATCH_JOBS_LOCK:
+        job = BATCH_JOBS.get(job_id)
+        if job is not None:
+            job.update(fields)
 
 
 def sync_admin_from_env():
@@ -527,8 +540,61 @@ def admin_overview(current_user: dict = Depends(get_current_user)):
     }
 
 
+def _run_batch_job_worker(job_id: str):
+    with BATCH_JOBS_LOCK:
+        job = BATCH_JOBS.get(job_id)
+        if not job:
+            return
+        job_dir = Path(job["job_dir"])
+        input_dir = Path(job["input_dir"])
+        csv_path = Path(job["csv_path"])
+        params = dict(job["params"])
+
+    def on_progress(percent: int, stage: str, completed: int, total: int):
+        _update_job(
+            job_id,
+            percent=percent,
+            stage=stage,
+            completed=completed,
+            total=total,
+        )
+
+    try:
+        _, parts_count = run_batch(
+            input_dir=input_dir,
+            output_csv=csv_path,
+            make=params["make"],
+            model=params["model"],
+            engine=params["engine"],
+            business_name=params["business_name"],
+            shipping_policy=params["shipping_policy"],
+            schedule_delay=params["schedule_delay"],
+            auto_pricing=params["auto_pricing"],
+            pricing_mode=params["pricing_mode"],
+            log_callback=print,
+            progress_callback=on_progress,
+        )
+        _update_job(
+            job_id,
+            status="completed",
+            percent=100,
+            stage="CSV ready for download.",
+            parts_count=int(parts_count or 0),
+        )
+    except Exception as exc:
+        shutil.rmtree(job_dir, ignore_errors=True)
+        _update_job(
+            job_id,
+            status="failed",
+            percent=100,
+            stage="Batch processing failed.",
+            error=str(exc),
+        )
+
+
 @app.post("/api/process-batch")
 async def process_batch(
+    background_tasks: BackgroundTasks,
     business_name: str = Form(""),
     shipping_policy: str = Form("GSP_AUTO"),
     schedule_delay: str = Form("2w"),
@@ -549,10 +615,9 @@ async def process_batch(
     available_credits = 0 if is_admin else max(0, int(current_user.get("free_item_credits") or 0))
     credits_to_use = min(uploaded_count, available_credits)
     billable_count = 0 if is_admin else max(0, uploaded_count - credits_to_use)
-    paid_session = None
+    clean_session_id = (paid_session_id or "").strip()
 
     if billable_count > 0:
-        clean_session_id = (paid_session_id or "").strip()
         if not clean_session_id:
             checkout_info = None
             if _get_stripe_secret():
@@ -593,6 +658,7 @@ async def process_batch(
                 detail=f"Paid session covers {paid_session['parts_count']} billable items, but {billable_count} are needed.",
             )
 
+    job_id = uuid.uuid4().hex
     job_dir = Path(tempfile.mkdtemp(prefix="msr_batch_"))
     input_dir = job_dir / "photos"
     input_dir.mkdir(parents=True, exist_ok=True)
@@ -607,81 +673,160 @@ async def process_batch(
     use_auto_pricing = auto_pricing.strip().lower() in {"1", "true", "yes", "on"}
     effective_business_name = (business_name or "").strip() or (current_user.get("business_name") or "")
 
-    try:
-        _, parts_count = run_batch(
-            input_dir=input_dir,
-            output_csv=csv_path,
-            make=make,
-            model=model,
-            engine=engine,
-            business_name=effective_business_name,
-            shipping_policy=shipping_policy,
-            schedule_delay=schedule_delay,
-            auto_pricing=use_auto_pricing,
-            pricing_mode=pricing_mode,
-            log_callback=print,
-        )
+    with BATCH_JOBS_LOCK:
+        BATCH_JOBS[job_id] = {
+            "job_id": job_id,
+            "user_id": int(current_user["id"]),
+            "is_admin": is_admin,
+            "available_credits": available_credits,
+            "paid_session_id": clean_session_id,
+            "job_dir": str(job_dir),
+            "input_dir": str(input_dir),
+            "csv_path": str(csv_path),
+            "status": "running",
+            "percent": 1,
+            "stage": "Queued for processing...",
+            "completed": 0,
+            "total": uploaded_count,
+            "parts_count": 0,
+            "settled": False,
+            "error": None,
+            "params": {
+                "make": make,
+                "model": model,
+                "engine": engine,
+                "business_name": effective_business_name,
+                "shipping_policy": shipping_policy,
+                "schedule_delay": schedule_delay,
+                "auto_pricing": use_auto_pricing,
+                "pricing_mode": pricing_mode,
+            },
+        }
 
-        detected_parts = int(parts_count or 0)
-        actual_credits_to_use = 0 if is_admin else min(detected_parts, available_credits)
-        actual_billable_parts = 0 if is_admin else max(0, detected_parts - actual_credits_to_use)
+    background_tasks.add_task(_run_batch_job_worker, job_id)
 
-        if actual_billable_parts > 0:
-            if not paid_session or paid_session.get("consumed"):
-                raise HTTPException(
-                    status_code=402,
-                    detail=(
-                        f"Batch detected {detected_parts} parts ({actual_billable_parts} beyond your "
-                        f"{available_credits} free credits), requiring payment."
-                    ),
-                )
-            if int(paid_session.get("parts_count") or 0) < actual_billable_parts:
-                raise HTTPException(
-                    status_code=402,
-                    detail=(
-                        f"Batch detected {detected_parts} parts ({actual_billable_parts} billable), "
-                        f"which exceeds your paid session allowance of {paid_session['parts_count']}."
-                    ),
-                )
+    return JSONResponse(
+        status_code=202,
+        content={
+            "job_id": job_id,
+            "status": "running",
+            "percent": 1,
+            "stage": "Queued for processing...",
+        },
+    )
 
+
+@app.get("/api/batch-jobs/{job_id}")
+def get_batch_job_status(job_id: str, current_user: dict = Depends(get_current_user)):
+    with BATCH_JOBS_LOCK:
+        job = BATCH_JOBS.get(job_id)
+        if not job or int(job["user_id"]) != int(current_user["id"]):
+            raise HTTPException(status_code=404, detail="Batch job not found.")
+        return {
+            "job_id": job["job_id"],
+            "status": job["status"],
+            "percent": job["percent"],
+            "stage": job["stage"],
+            "completed": job["completed"],
+            "total": job["total"],
+            "parts_count": job["parts_count"],
+            "error": job["error"],
+        }
+
+
+@app.get("/api/batch-jobs/{job_id}/download")
+def download_batch_job_csv(job_id: str, current_user: dict = Depends(get_current_user)):
+    with BATCH_JOBS_LOCK:
+        job = BATCH_JOBS.get(job_id)
+        if not job or int(job["user_id"]) != int(current_user["id"]):
+            raise HTTPException(status_code=404, detail="Batch job not found.")
+        status_val = job["status"]
+        csv_path = Path(job["csv_path"])
+        job_dir = Path(job["job_dir"])
+        detected_parts = int(job["parts_count"] or 0)
+        is_admin = bool(job["is_admin"])
+        available_credits = int(job["available_credits"] or 0)
+        clean_session_id = job["paid_session_id"]
+        params = dict(job["params"])
+        already_settled = bool(job["settled"])
+
+    if status_val == "failed":
+        raise HTTPException(status_code=500, detail=job.get("error") or "Batch processing failed.")
+    if status_val != "completed" or not csv_path.exists():
+        raise HTTPException(status_code=409, detail="Batch job is not finished yet.")
+
+    actual_credits_to_use = 0 if is_admin else min(detected_parts, available_credits)
+    actual_billable_parts = 0 if is_admin else max(0, detected_parts - actual_credits_to_use)
+    paid_session = None
+
+    if actual_billable_parts > 0 and not already_settled:
+        if not clean_session_id:
+            raise HTTPException(
+                status_code=402,
+                detail=(
+                    f"Batch detected {detected_parts} parts ({actual_billable_parts} beyond your "
+                    f"{available_credits} free credits), requiring payment."
+                ),
+            )
+        paid_session = get_paid_batch_session(clean_session_id, current_user["id"])
+        if not paid_session or paid_session.get("consumed"):
+            raise HTTPException(
+                status_code=402,
+                detail="Paid checkout session was not confirmed by webhook or has already been used.",
+            )
+        if int(paid_session.get("parts_count") or 0) < actual_billable_parts:
+            raise HTTPException(
+                status_code=402,
+                detail=(
+                    f"Batch detected {detected_parts} parts ({actual_billable_parts} billable), "
+                    f"which exceeds your paid session allowance of {paid_session['parts_count']}."
+                ),
+            )
+
+    if not already_settled:
         credit_result = (
             {"used": 0, "remaining": available_credits}
             if is_admin
             else consume_free_item_credits_up_to(current_user["id"], detected_parts)
         )
-
         usage_result = record_batch_usage(
             user_id=current_user["id"],
-            make=make,
-            model=model,
-            engine=engine,
+            make=params["make"],
+            model=params["model"],
+            engine=params["engine"],
             parts_count=detected_parts,
-            auto_pricing=use_auto_pricing,
-            pricing_mode=pricing_mode,
+            auto_pricing=params["auto_pricing"],
+            pricing_mode=params["pricing_mode"],
             mark_free_test_used=(not is_admin and credit_result["used"] > 0),
             billable_parts_count=actual_billable_parts,
             waive_charge=is_admin,
         )
         if paid_session:
             consume_paid_batch_session(paid_session["session_id"], current_user["id"])
-    except HTTPException:
-        shutil.rmtree(job_dir, ignore_errors=True)
-        raise
-    except Exception as exc:
-        shutil.rmtree(job_dir, ignore_errors=True)
-        raise HTTPException(status_code=500, detail=str(exc))
+        time_saved_range = (
+            usage_result["user_stats"]["time_saved"]["range_label"]
+            .replace("\u2013", "-")
+            .replace("\u2014", "-")
+            .encode("ascii", "ignore")
+            .decode("ascii")
+        )
+        charge_str = f"{usage_result['per_part_charge_gbp']:.2f}"
+        _update_job(
+            job_id,
+            settled=True,
+            time_saved_range=time_saved_range,
+            charge_str=charge_str,
+        )
+    else:
+        with BATCH_JOBS_LOCK:
+            job = BATCH_JOBS.get(job_id) or {}
+            time_saved_range = job.get("time_saved_range") or "0.0-0.0 mins"
+            charge_str = job.get("charge_str") or "0.00"
 
-    time_saved_range = (
-        usage_result["user_stats"]["time_saved"]["range_label"]
-        .replace("\u2013", "-")
-        .replace("\u2014", "-")
-        .encode("ascii", "ignore")
-        .decode("ascii")
-    )
     headers = {
-        "X-Parts-Processed": str(parts_count),
+        "X-Parts-Processed": str(detected_parts),
         "X-Time-Saved-Range": time_saved_range,
-        "X-Batch-Charge-GBP": f"{usage_result['per_part_charge_gbp']:.2f}",
+        "X-Batch-Charge-GBP": charge_str,
     }
     return FileResponse(
         path=csv_path,
