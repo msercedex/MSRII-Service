@@ -27,6 +27,9 @@ def init_db():
                     business_name TEXT NOT NULL DEFAULT '',
                     contact_name TEXT NOT NULL DEFAULT '',
                     phone TEXT NOT NULL DEFAULT '',
+                    email_verified BOOLEAN NOT NULL DEFAULT FALSE,
+                    email_verification_token TEXT,
+                    email_verification_expires_at TIMESTAMPTZ,
                     stripe_customer_id TEXT,
                     has_payment_method BOOLEAN NOT NULL DEFAULT FALSE,
                     free_test_used BOOLEAN NOT NULL DEFAULT FALSE,
@@ -42,6 +45,9 @@ def init_db():
 
             cur.execute(f"""
                 ALTER TABLE users
+                    ADD COLUMN IF NOT EXISTS email_verified BOOLEAN NOT NULL DEFAULT FALSE,
+                    ADD COLUMN IF NOT EXISTS email_verification_token TEXT,
+                    ADD COLUMN IF NOT EXISTS email_verification_expires_at TIMESTAMPTZ,
                     ADD COLUMN IF NOT EXISTS stripe_customer_id TEXT,
                     ADD COLUMN IF NOT EXISTS has_payment_method BOOLEAN NOT NULL DEFAULT FALSE,
                     ADD COLUMN IF NOT EXISTS free_test_used BOOLEAN NOT NULL DEFAULT FALSE,
