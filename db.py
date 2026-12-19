@@ -96,15 +96,17 @@ def compute_time_saved(parts_count: int) -> dict:
     min_seconds = count * 60
     max_seconds = count * 120
     avg_seconds = count * 90
+    min_mins = round(min_seconds / 60, 1)
+    max_mins = round(max_seconds / 60, 1)
     return {
         "min_seconds": min_seconds,
         "max_seconds": max_seconds,
         "avg_seconds": avg_seconds,
-        "min_minutes": round(min_seconds / 60, 1),
-        "max_minutes": round(max_seconds / 60, 1),
+        "min_minutes": min_mins,
+        "max_minutes": max_mins,
         "avg_minutes": round(avg_seconds / 60, 1),
         "avg_hours": round(avg_seconds / 3600, 2),
-        "range_label": f"{round(min_seconds / 60, 1)}–{round(max_seconds / 60, 1)} mins",
+        "range_label": f"{min_mins}-{max_mins} mins",
     }
 
 
