@@ -1,8 +1,10 @@
 import os
+import secrets
 import uuid
 import shutil
 import tempfile
 import threading
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import List, Optional
 from contextlib import asynccontextmanager
@@ -10,7 +12,7 @@ from contextlib import asynccontextmanager
 import stripe
 from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from pydantic import BaseModel, EmailStr
 from starlette.background import BackgroundTask
 
@@ -37,6 +39,7 @@ from auth import (
     seed_admin_if_configured,
     verify_password,
 )
+from mailer import send_verification_email, send_welcome_email
 
 
 def _get_stripe_secret() -> str:
@@ -54,7 +57,27 @@ def _get_price_per_part_gbp() -> float:
 
 
 def _get_frontend_url() -> str:
-    return (os.getenv("FRONTEND_URL") or "https://msrii.autoaimachine.bid").strip().rstrip("/")
+    raw = (
+        os.getenv("APP_FRONTEND_URL")
+        or os.getenv("FRONTEND_URL")
+        or "https://msrii.autoaimachine.bid"
+    )
+    return raw.strip().rstrip("/")
+
+
+def _get_backend_public_url(request: Optional[Request] = None) -> str:
+    raw = (os.getenv("BACKEND_PUBLIC_URL") or "").strip().rstrip("/")
+    if raw:
+        return raw
+    if request is not None:
+        return str(request.base_url).rstrip("/")
+    return "https://msrii-service.onrender.com"
+
+
+def _issue_verification_token() -> tuple[str, datetime]:
+    token = secrets.token_urlsafe(32)
+    expires_at = datetime.now(timezone.utc) + timedelta(hours=24)
+    return token, expires_at
 
 
 BATCH_JOBS: dict[str, dict] = {}
@@ -84,7 +107,10 @@ def sync_admin_from_env():
                     """
                     UPDATE users
                     SET role = 'admin',
-                        password_hash = %s
+                        password_hash = %s,
+                        email_verified = TRUE,
+                        email_verification_token = NULL,
+                        email_verification_expires_at = NULL
                     WHERE id = %s
                     """,
                     (pw_hash, existing["id"]),
@@ -94,9 +120,9 @@ def sync_admin_from_env():
                     """
                     INSERT INTO users (
                         email, password_hash, role, business_name, contact_name, phone,
-                        free_item_credits, monthly_fee_gbp
+                        email_verified, free_item_credits, monthly_fee_gbp
                     )
-                    VALUES (%s, %s, 'admin', 'MSR Marketing', 'Super Admin', '', 0, 0.0)
+                    VALUES (%s, %s, 'admin', 'MSR Marketing', 'Super Admin', '', TRUE, 0, 0.0)
                     """,
                     (admin_email, pw_hash),
                 )
@@ -140,6 +166,10 @@ class LoginRequest(BaseModel):
     password: str
 
 
+class ResendVerificationRequest(BaseModel):
+    email: EmailStr
+
+
 class ProfileUpdateRequest(BaseModel):
     business_name: str = ""
     contact_name: str = ""
@@ -168,6 +198,7 @@ def _build_user_profile_payload(user_row: dict) -> dict:
         "id": user_row["id"],
         "email": user_row["email"],
         "role": user_row["role"],
+        "email_verified": bool(user_row.get("email_verified")) or is_admin,
         "business_name": user_row.get("business_name") or "",
         "contact_name": user_row.get("contact_name") or "",
         "phone": user_row.get("phone") or "",
@@ -260,10 +291,14 @@ def health_check():
 
 
 @app.post("/api/auth/register")
-def register(payload: RegisterRequest):
+def register(payload: RegisterRequest, request: Request):
     email = payload.email.strip().lower()
     if len(payload.password) < 8:
         raise HTTPException(status_code=400, detail="Password must be at least 8 characters.")
+
+    clean_business = payload.business_name.strip()
+    clean_contact = payload.contact_name.strip()
+    verification_token, expires_at = _issue_verification_token()
 
     with get_connection() as conn:
         with conn.cursor() as cur:
@@ -275,10 +310,11 @@ def register(payload: RegisterRequest):
                 """
                 INSERT INTO users (
                     email, password_hash, role, business_name, contact_name, phone,
+                    email_verified, email_verification_token, email_verification_expires_at,
                     free_item_credits, monthly_fee_gbp
                 )
-                VALUES (%s, %s, 'user', %s, %s, %s, %s, %s)
-                RETURNING id, email, role, business_name, contact_name, phone,
+                VALUES (%s, %s, 'user', %s, %s, %s, FALSE, %s, %s, %s, %s)
+                RETURNING id, email, role, email_verified, business_name, contact_name, phone,
                           stripe_customer_id, has_payment_method, free_test_used,
                           free_item_credits, monthly_fee_gbp, parts_processed,
                           batches_processed, per_part_earned_gbp, total_earned_gbp
@@ -286,9 +322,11 @@ def register(payload: RegisterRequest):
                 (
                     email,
                     hash_password(payload.password),
-                    payload.business_name.strip(),
-                    payload.contact_name.strip(),
+                    clean_business,
+                    clean_contact,
                     payload.phone.strip(),
+                    verification_token,
+                    expires_at,
                     DEFAULT_FREE_ITEM_CREDITS,
                     MONTHLY_FEE_GBP,
                 ),
@@ -296,8 +334,128 @@ def register(payload: RegisterRequest):
             created = cur.fetchone()
         conn.commit()
 
-    token = create_access_token(created["id"], created["role"])
-    return {"token": token, "user": _build_user_profile_payload(created)}
+    verify_url = f"{_get_backend_public_url(request)}/api/auth/verify-email?token={verification_token}"
+    sent = send_verification_email(
+        to_email=email,
+        verify_url=verify_url,
+        contact_name=clean_contact,
+        business_name=clean_business,
+    )
+
+    return {
+        "requires_verification": True,
+        "email_sent": bool(sent),
+        "message": (
+            "Account created. Please check your inbox and click the verification link "
+            "(valid for 24 hours) before signing in."
+        ),
+        "user": _build_user_profile_payload(created),
+    }
+
+
+@app.get("/api/auth/verify-email")
+def verify_email(token: str = ""):
+    frontend_url = _get_frontend_url()
+    clean_token = (token or "").strip()
+    if not clean_token:
+        return RedirectResponse(url=f"{frontend_url}/?verified=invalid", status_code=302)
+
+    now = datetime.now(timezone.utc)
+    welcome_payload = None
+
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT id, email, email_verified, email_verification_expires_at,
+                       contact_name, business_name
+                FROM users
+                WHERE email_verification_token = %s
+                """,
+                (clean_token,),
+            )
+            user = cur.fetchone()
+            if not user:
+                return RedirectResponse(url=f"{frontend_url}/?verified=invalid", status_code=302)
+
+            expires_at = user.get("email_verification_expires_at")
+            if expires_at is not None:
+                if expires_at.tzinfo is None:
+                    expires_at = expires_at.replace(tzinfo=timezone.utc)
+                if expires_at < now:
+                    return RedirectResponse(url=f"{frontend_url}/?verified=expired", status_code=302)
+
+            already_verified = bool(user.get("email_verified"))
+            cur.execute(
+                """
+                UPDATE users
+                SET email_verified = TRUE,
+                    email_verification_token = NULL,
+                    email_verification_expires_at = NULL
+                WHERE id = %s
+                """,
+                (user["id"],),
+            )
+            if not already_verified:
+                welcome_payload = {
+                    "email": user["email"],
+                    "contact_name": user.get("contact_name") or "",
+                    "business_name": user.get("business_name") or "",
+                }
+        conn.commit()
+
+    if welcome_payload:
+        send_welcome_email(
+            to_email=welcome_payload["email"],
+            contact_name=welcome_payload["contact_name"],
+            business_name=welcome_payload["business_name"],
+        )
+
+    return RedirectResponse(url=f"{frontend_url}/?verified=1", status_code=302)
+
+
+@app.post("/api/auth/resend-verification")
+def resend_verification(payload: ResendVerificationRequest, request: Request):
+    email = payload.email.strip().lower()
+    verification_token, expires_at = _issue_verification_token()
+    user_to_notify = None
+
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT id, email, role, email_verified, contact_name, business_name
+                FROM users
+                WHERE LOWER(email) = %s
+                """,
+                (email,),
+            )
+            user = cur.fetchone()
+            if user and (user.get("role") or "").lower() != "admin" and not user.get("email_verified"):
+                cur.execute(
+                    """
+                    UPDATE users
+                    SET email_verification_token = %s,
+                        email_verification_expires_at = %s
+                    WHERE id = %s
+                    """,
+                    (verification_token, expires_at, user["id"]),
+                )
+                user_to_notify = user
+        conn.commit()
+
+    if user_to_notify:
+        verify_url = f"{_get_backend_public_url(request)}/api/auth/verify-email?token={verification_token}"
+        send_verification_email(
+            to_email=user_to_notify["email"],
+            verify_url=verify_url,
+            contact_name=user_to_notify.get("contact_name") or "",
+            business_name=user_to_notify.get("business_name") or "",
+        )
+
+    return {
+        "message": "If an unverified account exists for that email, a new 24-hour verification link has been sent."
+    }
 
 
 @app.post("/api/auth/login")
@@ -310,6 +468,13 @@ def login(payload: LoginRequest):
 
     if not user or not verify_password(payload.password, user["password_hash"]):
         raise HTTPException(status_code=401, detail="Invalid email or password.")
+
+    is_admin = (user.get("role") or "").lower() == "admin"
+    if not is_admin and not bool(user.get("email_verified")):
+        raise HTTPException(
+            status_code=403,
+            detail="Please verify your email address before signing in. Use Resend Verification if needed.",
+        )
 
     token = create_access_token(user["id"], user["role"])
     return {"token": token, "user": _build_user_profile_payload(user)}
@@ -331,7 +496,7 @@ def update_me(payload: ProfileUpdateRequest, current_user: dict = Depends(get_cu
                     contact_name = %s,
                     phone = %s
                 WHERE id = %s
-                RETURNING id, email, role, business_name, contact_name, phone,
+                RETURNING id, email, role, email_verified, business_name, contact_name, phone,
                           stripe_customer_id, has_payment_method, free_test_used,
                           free_item_credits, monthly_fee_gbp, parts_processed,
                           batches_processed, per_part_earned_gbp, total_earned_gbp
@@ -459,7 +624,7 @@ def admin_overview(current_user: dict = Depends(get_current_user)):
         with conn.cursor() as cur:
             cur.execute(
                 """
-                SELECT id, email, role, business_name, contact_name, phone,
+                SELECT id, email, role, email_verified, business_name, contact_name, phone,
                        stripe_customer_id, has_payment_method, free_test_used,
                        free_item_credits, monthly_fee_gbp, parts_processed,
                        batches_processed, per_part_earned_gbp, total_earned_gbp,
@@ -511,6 +676,7 @@ def admin_overview(current_user: dict = Depends(get_current_user)):
         accounts.append({
             "id": u["id"],
             "email": u["email"],
+            "email_verified": bool(u.get("email_verified")),
             "business_name": u.get("business_name") or "",
             "contact_name": u.get("contact_name") or "",
             "phone": u.get("phone") or "",
